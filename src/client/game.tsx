@@ -57,6 +57,71 @@ function getHeatBadge(heat: 'COLD' | 'WARM' | 'CROWDED'): {
   }
 }
 
+function formatTimeUntilNextUtcMidnight(): string {
+  const now = new Date();
+  const nextMidnight = Date.UTC(
+    now.getUTCFullYear(),
+    now.getUTCMonth(),
+    now.getUTCDate() + 1,
+    0,
+    0,
+    0
+  );
+  const diffSec = Math.max(0, Math.floor((nextMidnight - now.getTime()) / 1000));
+  const hrs = String(Math.floor(diffSec / 3600)).padStart(2, '0');
+  const mins = String(Math.floor((diffSec % 3600) / 60)).padStart(2, '0');
+  const secs = String(diffSec % 60).padStart(2, '0');
+  return `${hrs}:${mins}:${secs}`;
+}
+
+function buildSpoilerFreeShareText(state: GameStateResponse): string {
+  const evalData = state.evaluation;
+  if (!evalData) return '';
+
+  const grid = evalData.vaultOutcomes
+    .map((o) => {
+      if (o.userBid <= 0) return '⬛';
+      return o.triggeredWin ? '🟩' : '🟥';
+    })
+    .join(' ');
+
+  const netSign = evalData.netProfit >= 0 ? '+' : '';
+  const streakPart = state.streak > 0 ? ` • 🔥 ${state.streak}d streak` : '';
+
+  return [
+    `🔐 **5 Vaults: Blind Auction** (${state.dateKey})`,
+    `${evalData.personaBadge} **${evalData.personaTitle}** — **${evalData.totalPayout.toLocaleString()} Coins** (${netSign}${evalData.roiPercentage}% ROI)`,
+    `Vault Grid: ${grid} • Beats **${state.percentile}%** of players${streakPart}`,
+  ].join('\n\n');
+}
+
+function copyTextSafe(text: string): Promise<boolean> {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    return navigator.clipboard
+      .writeText(text)
+      .then(() => true)
+      .catch(() => fallbackTextareaCopy(text));
+  }
+  return Promise.resolve(fallbackTextareaCopy(text));
+}
+
+function fallbackTextareaCopy(text: string): boolean {
+  try {
+    const el = document.createElement('textarea');
+    el.value = text;
+    el.setAttribute('readonly', '');
+    el.style.position = 'fixed';
+    el.style.opacity = '0';
+    document.body.appendChild(el);
+    el.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(el);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 function MiniVaultSvg({ active }: { active: boolean }) {
   return (
     <svg
@@ -95,9 +160,14 @@ export const GameApp = () => {
   const [vaults, setVaults] = useState<VaultDefinition[]>(() => getDailyVaults(fallbackDate));
   const [bids, setBids] = useState<BidAllocation>(EMPTY_BIDS);
   const [loading, setLoading] = useState<boolean>(true);
+  const [refreshing, setRefreshing] = useState<boolean>(false);
   const [submitting, setSubmitting] = useState<boolean>(false);
+  const [sharingComment, setSharingComment] = useState<boolean>(false);
+  const [commentShared, setCommentShared] = useState<boolean>(false);
+  const [copiedCard, setCopiedCard] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [muted, setMuted] = useState<boolean>(false);
+  const [countdown, setCountdown] = useState<string>(() => formatTimeUntilNextUtcMidnight());
 
   useEffect(() => {
     let active = true;
@@ -127,10 +197,33 @@ export const GameApp = () => {
 
     void fetchInitialState();
 
+    const timer = window.setInterval(() => {
+      setCountdown(formatTimeUntilNextUtcMidnight());
+    }, 1000);
+
     return () => {
       active = false;
+      window.clearInterval(timer);
     };
   }, []);
+
+  const handleRefreshLivePool = async () => {
+    if (refreshing) return;
+    try {
+      setRefreshing(true);
+      setErrorMsg(null);
+      const res = await fetch('/api/state');
+      if (!res.ok) throw new Error('Sync failed');
+      const data = (await res.json()) as GameStateResponse;
+      setGameState(data);
+      setVaults(data.vaults);
+      soundEngine.playCoinTick(true);
+    } catch {
+      setErrorMsg('Could not refresh live pool right now.');
+    } finally {
+      setRefreshing(false);
+    }
+  };
 
   const allocatedTotal = VAULT_IDS.reduce((sum, id) => sum + (bids[id] ?? 0), 0);
   const remainingCoins = STARTING_COINS - allocatedTotal;
@@ -221,9 +314,52 @@ export const GameApp = () => {
     }
   };
 
+  const handleShareToComments = async () => {
+    if (!gameState || sharingComment || commentShared) return;
+    const text = buildSpoilerFreeShareText(gameState);
+    if (!text) return;
+
+    try {
+      setSharingComment(true);
+      setErrorMsg(null);
+      const res = await fetch('/api/share-comment', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ commentText: text }),
+      });
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok) {
+        setErrorMsg(data.error ?? 'Could not post comment—try Copy Card instead.');
+        return;
+      }
+      setCommentShared(true);
+      soundEngine.playCoinTick(true);
+    } catch {
+      setErrorMsg('Comment share failed—use Copy Card instead.');
+    } finally {
+      setSharingComment(false);
+    }
+  };
+
+  const handleCopyFlexCard = async () => {
+    if (!gameState) return;
+    const text = buildSpoilerFreeShareText(gameState);
+    if (!text) return;
+
+    const ok = await copyTextSafe(text);
+    if (ok) {
+      setCopiedCard(true);
+      soundEngine.playCoinTick(true);
+      window.setTimeout(() => setCopiedCard(false), 2500);
+    } else {
+      setErrorMsg('Clipboard blocked by browser—select and copy manually.');
+    }
+  };
+
   const dateKey = gameState?.dateKey ?? fallbackDate;
   const streak = gameState?.streak ?? 0;
   const totalPlayers = gameState?.communityStats.totalPlayers ?? 0;
+  const totalPool = gameState?.communityStats.totalCoinsPool ?? 0;
 
   return (
     <div className="vault-grid-bg flex flex-col h-full min-h-screen max-w-3xl mx-auto px-3 sm:px-5 py-3 overflow-y-auto">
@@ -237,9 +373,9 @@ export const GameApp = () => {
               </h1>
               <span className="text-[11px] font-mono text-slate-400 tabular-nums">{dateKey}</span>
             </div>
-            <p className="text-[11px] text-slate-400">
+            <p className="text-[11px] text-slate-400 tabular-nums">
               {totalPlayers > 0
-                ? `${totalPlayers} subreddit players in today's pool`
+                ? `${totalPlayers} players • ${totalPool.toLocaleString()} coins in pool`
                 : 'Be among the first to set today’s meta'}
             </p>
           </div>
@@ -324,8 +460,9 @@ export const GameApp = () => {
           <p className="text-xs font-medium tracking-wide uppercase">Unlocking Today’s Vaults...</p>
         </div>
       ) : gameState?.hasSubmitted && gameState.evaluation ? (
-        /* Locked Result Summary (Upgraded with full charts & comment share in Phase 6) */
-        <section className="my-3 space-y-3">
+        /* Post-Lock Reveal Dashboard + Live Community X-Ray + Comment Share */
+        <section className="my-3 space-y-3 pb-4">
+          {/* Hero Payout & Persona Card */}
           <div className="rounded-2xl bg-slate-900/95 border border-amber-500/40 p-4 text-center shadow-xl">
             <span className="inline-block px-3 py-1 rounded-full text-xs font-bold bg-amber-500/15 text-amber-300 border border-amber-500/30">
               {gameState.evaluation.personaBadge} {gameState.evaluation.personaTitle}
@@ -334,7 +471,7 @@ export const GameApp = () => {
               {gameState.evaluation.totalPayout.toLocaleString()} COINS
             </h2>
             <p
-              className={`text-sm font-bold mt-0.5 tabular-nums ${
+              className={`text-xs sm:text-sm font-bold mt-0.5 tabular-nums ${
                 gameState.evaluation.netProfit >= 0 ? 'text-emerald-400' : 'text-rose-400'
               }`}
             >
@@ -342,43 +479,156 @@ export const GameApp = () => {
               {gameState.evaluation.netProfit} Net ({gameState.evaluation.roiPercentage}% ROI) • Beats{' '}
               {gameState.percentile}% of players
             </p>
-          </div>
 
-          <div className="space-y-2">
-            {gameState.evaluation.vaultOutcomes.map((outcome) => (
-              <div
-                key={outcome.vaultId}
-                className={`rounded-xl p-3 border ${
-                  outcome.triggeredWin
-                    ? 'bg-emerald-950/30 border-emerald-500/40'
-                    : 'bg-slate-900/90 border-slate-800'
+            {/* Spoiler-Free Emoji Flex Strip */}
+            <div className="mt-3 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-950/90 border border-slate-800">
+              {gameState.evaluation.vaultOutcomes.map((o) => {
+                const tile = o.userBid <= 0 ? '⬛' : o.triggeredWin ? '🟩' : '🟥';
+                return (
+                  <span key={o.vaultId} className="text-sm" title={`Vault ${o.vaultId}`}>
+                    {tile}
+                  </span>
+                );
+              })}
+              <span className="text-[11px] font-mono text-slate-400 ml-1">SPOILER-FREE CARD</span>
+            </div>
+
+            {/* Social Viral Share Buttons */}
+            <div className="mt-3 grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                disabled={sharingComment || commentShared}
+                onClick={() => void handleShareToComments()}
+                className={`py-2 px-3 rounded-xl text-xs font-extrabold tracking-wide transition-all cursor-pointer ${
+                  commentShared
+                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                    : 'bg-amber-500 hover:bg-amber-400 text-slate-950 shadow-md active:scale-[0.98]'
                 }`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="px-2 py-0.5 rounded bg-slate-800 text-xs font-black text-amber-400">
-                      {outcome.vaultId}
-                    </span>
-                    <span className="text-xs sm:text-sm font-bold text-white">
-                      {outcome.codeName}
-                    </span>
-                  </div>
-                  <div className="text-right tabular-nums">
-                    <span className="text-xs text-slate-400 mr-2">
-                      Bid {outcome.userBid} × {outcome.appliedMultiplier}x
-                    </span>
-                    <span
-                      className={`text-sm font-black ${
-                        outcome.triggeredWin ? 'text-emerald-400' : 'text-slate-300'
-                      }`}
-                    >
-                      = {outcome.payout}
-                    </span>
-                  </div>
-                </div>
-                <p className="text-xs text-slate-300 mt-1.5">{outcome.verdictReason}</p>
+                {commentShared
+                  ? '✓ Posted in Comments'
+                  : sharingComment
+                  ? 'Posting...'
+                  : '💬 Post Flex Comment'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleCopyFlexCard()}
+                className="py-2 px-3 rounded-xl text-xs font-extrabold tracking-wide bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 cursor-pointer active:scale-[0.98]"
+              >
+                {copiedCard ? '✓ Copied Card!' : '📋 Copy Flex Card'}
+              </button>
+            </div>
+          </div>
+
+          {/* Live Subreddit Coin Distribution Bars */}
+          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-3.5">
+            <div className="flex items-center justify-between mb-2.5">
+              <div>
+                <h3 className="text-xs font-black uppercase tracking-wider text-amber-400">
+                  Live Subreddit Pool X-Ray
+                </h3>
+                <p className="text-[11px] text-slate-400">
+                  Payouts update live as more Redditors lock bids today
+                </p>
               </div>
-            ))}
+              <button
+                type="button"
+                disabled={refreshing}
+                onClick={() => void handleRefreshLivePool()}
+                className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 cursor-pointer"
+              >
+                {refreshing ? 'Syncing...' : '↻ Sync Pool'}
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              {gameState.evaluation.vaultOutcomes.map((o) => {
+                const bidders = gameState.communityStats.biddersPerVault[o.vaultId] ?? 0;
+                return (
+                  <div key={o.vaultId} className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px] tabular-nums">
+                      <span className="font-bold text-slate-200">
+                        <span className="text-amber-400 mr-1">{o.vaultId}.</span>
+                        {o.codeName}
+                      </span>
+                      <span className="text-slate-300 font-semibold">
+                        {o.communitySharePct}% pool ({bidders} {bidders === 1 ? 'bidder' : 'bidders'})
+                      </span>
+                    </div>
+                    <div className="w-full h-2 rounded-full bg-slate-950 overflow-hidden border border-slate-800/80">
+                      <div
+                        className={`h-full transition-all duration-500 ${
+                          o.triggeredWin ? 'bg-emerald-400' : 'bg-amber-500/80'
+                        }`}
+                        style={{ width: `${Math.min(100, Math.max(2, o.communitySharePct))}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Individual Vault Payout Breakdown */}
+          <div className="space-y-2">
+            {gameState.evaluation.vaultOutcomes.map((outcome) => {
+              const actuallyWonCoins = outcome.userBid > 0 && outcome.triggeredWin;
+              const skippedVault = outcome.userBid <= 0;
+
+              return (
+                <div
+                  key={outcome.vaultId}
+                  className={`rounded-xl p-3 border ${
+                    actuallyWonCoins
+                      ? 'bg-emerald-950/30 border-emerald-500/40'
+                      : skippedVault
+                      ? 'bg-slate-900/55 border-slate-800/70 opacity-85'
+                      : 'bg-rose-950/20 border-rose-500/30'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="px-2 py-0.5 rounded bg-slate-800 text-xs font-black text-amber-400">
+                        {outcome.vaultId}
+                      </span>
+                      <span className="text-xs sm:text-sm font-bold text-white truncate">
+                        {outcome.codeName}
+                      </span>
+                      {skippedVault && (
+                        <span className="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase bg-slate-800 text-slate-400">
+                          Skipped
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-right tabular-nums shrink-0">
+                      <span className="text-xs text-slate-400 mr-1.5">
+                        {outcome.userBid} × {outcome.appliedMultiplier}x
+                      </span>
+                      <span
+                        className={`text-sm font-black ${
+                          actuallyWonCoins
+                            ? 'text-emerald-400'
+                            : skippedVault
+                            ? 'text-slate-400'
+                            : 'text-rose-300'
+                        }`}
+                      >
+                        = {outcome.payout}
+                      </span>
+                    </div>
+                  </div>
+                  <p className="text-xs text-slate-300 mt-1.5">{outcome.verdictReason}</p>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Daily Comeback Reset Countdown Footer */}
+          <div className="rounded-xl bg-slate-950/90 border border-slate-800 px-3.5 py-2.5 flex items-center justify-between text-xs tabular-nums">
+            <span className="text-slate-400">Next 5 Vaults Reset (UTC)</span>
+            <span className="font-mono font-bold text-amber-400">{countdown}</span>
           </div>
         </section>
       ) : (
