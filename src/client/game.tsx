@@ -89,7 +89,7 @@ function buildSpoilerFreeShareText(state: GameStateResponse): string {
   const streakPart = state.streak > 0 ? ` • 🔥 ${state.streak}d streak` : '';
 
   return [
-    `🔐 **5 Vaults: Blind Auction** (${state.dateKey})`,
+    `🔐 **5 Vaults: Blind Auction** (${state.dateKey}) — **u/${state.username}**`,
     `${evalData.personaBadge} **${evalData.personaTitle}** — **${evalData.totalPayout.toLocaleString()} Coins** (${netSign}${evalData.roiPercentage}% ROI)`,
     `Vault Grid: ${grid} • Beats **${state.percentile}%** of players${streakPart}`,
   ].join('\n\n');
